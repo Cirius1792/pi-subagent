@@ -328,13 +328,55 @@ Parallel: 3/3 succeeded
 - **Depth + Cycle Guards** — Depth limiting and ancestry-cycle checks prevent runaway recursive delegation by default.
 - **Streaming Updates** — Watch subagent progress in real-time as tool calls and outputs stream in.
 - **Rich TUI Rendering** — Collapsed/expanded views with usage stats, tool call previews, and markdown output.
-- **Security Confirmation** — Project-local agents require explicit user approval before execution.
+- **Security Confirmation** — Project-local agents require explicit user approval before execution by default.
+- **Persistent Repo Trust** — `/subagent trust` persists trust for a repo's project-local agents in user-owned settings, so trusted repos stop prompting.
+
+## Project-Agent Trust
+
+Project-local agents (`.pi/agents/*.md`) are repo-controlled prompts. By default the extension asks for confirmation before running them, and `confirmProjectAgents: false` on a tool call skips the prompt for that invocation only.
+
+For repositories you use frequently, persist trust from inside pi:
+
+```text
+/subagent trust
+```
+
+The command finds the nearest `.pi/agents` directory, shows the repository, the agents dir, the project-local agent names, and a security warning. After you approve, future `subagent` calls in that repo skip the confirmation prompt.
+
+Subcommands:
+
+| Command                    | Behavior                                                                          |
+| -------------------------- | --------------------------------------------------------------------------------- |
+| `/subagent trust`          | Trust the current repo's project-local agents (with confirmation)                 |
+| `/subagent trust status`   | Show whether project-local agents are trusted in the current repo                 |
+| `/subagent trust revoke`   | Remove trust for the current repo                                                 |
+| `/subagent trust list`     | List all trusted project-agent locations                                          |
+| `/subagent trust session`  | Trust for the current pi session only — nothing is written to disk                |
+
+Trust is stored **only in user-owned config**, never in the repo:
+
+```text
+~/.pi/agent/trust/subagent-project-agents.json
+```
+
+(`$PI_CODING_AGENT_DIR/trust/subagent-project-agents.json` when `PI_CODING_AGENT_DIR` is set.)
+
+Repo-controlled files such as `.pi/settings.json` can never mark a repository as trusted. Paths are canonicalized (`fs.realpathSync`), so symlinked repos do not create duplicate trust entries.
+
+Prompt priority:
+
+1. `confirmProjectAgents: false` — never prompt.
+2. Current repo's agents dir is trusted (persisted or session) — never prompt.
+3. Otherwise prompt before running project-local agents.
+
+Non-interactive (non-UI) runs stay safe: project-local agents are blocked unless the repo is already trusted.
 
 ## Project Structure
 
 ```
-index.ts       — Extension entry point: lifecycle hooks, tool registration, mode orchestration
+index.ts       — Extension entry point: lifecycle hooks, tool registration, trust command, mode orchestration
 agents.ts      — Agent discovery: reads and parses .md files from the active Pi config dir and project directories
+trust.ts       — User-owned persistent trust store for project-local agents
 runner-cli.js  — Parent CLI inheritance: parses and normalizes flags forwarded to child processes
 runner.ts      — Process runner: starts `pi` subprocesses in spawn/fork context modes and streams JSON events
 render.ts      — TUI rendering: renderCall and renderResult for the subagent tool

@@ -17,6 +17,7 @@ import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import { Type } from "typebox";
 import {
   type AgentConfig,
+  type AgentDiscoveryResult,
   discoverAgents,
   normalizeInlineAgentDefinition,
 } from "./agents.js";
@@ -35,6 +36,14 @@ import {
   isResultError,
   isResultSuccess,
 } from "./types.js";
+import {
+  getTrustSource,
+  isProjectAgentsDirTrusted,
+  listTrustedProjectAgentDirs,
+  revokeProjectAgentsDir,
+  trustProjectAgentsDir,
+  trustProjectAgentsDirForSession,
+} from "./trust.js";
 
 // ---------------------------------------------------------------------------
 // Limits
@@ -119,7 +128,7 @@ const SubagentParams = Type.Object({
   confirmProjectAgents: Type.Optional(
     Type.Boolean({
       description:
-        "Whether to prompt the user before running project-local agents. Default: true.",
+        "Whether to prompt the user before running project-local agents. Default: true. Trusted repos (via /subagent trust) never prompt regardless of this setting.",
       default: true,
     }),
   ),
@@ -469,6 +478,160 @@ async function confirmProjectAgentsIfNeeded(
 }
 
 // ---------------------------------------------------------------------------
+// Trust command (/subagent trust ...)
+// ---------------------------------------------------------------------------
+
+const TRUST_COMMAND_USAGE = [
+  "Usage:",
+  "  /subagent trust               Trust project-local agents for this repository",
+  "  /subagent trust status        Show whether project-local agents are trusted here",
+  "  /subagent trust revoke        Remove trust for this repository",
+  "  /subagent trust list          List all trusted project-agent locations",
+  "  /subagent trust session       Trust for this session only (no disk write)",
+].join("\n");
+
+function buildProjectAgentTrustBody(discovery: AgentDiscoveryResult): string {
+  const agentNames = discovery.agents.map((a) => a.name).join(", ");
+  return [
+    `Repository: ${discovery.projectRoot ?? "(unknown)"}`,
+    `Agents dir: ${discovery.projectAgentsDir ?? "(unknown)"}`,
+    `Agents: ${agentNames || "(none)"}`,
+    "",
+    "Project-local agents are repo-controlled prompts. They may instruct the model",
+    "to read files, run tools, or execute commands through allowed tools.",
+    "",
+    "Only trust repositories you control or have reviewed.",
+  ].join("\n");
+}
+
+/**
+ * Handler for `/subagent` and its trust subcommands.
+ *
+ * Trust is always persisted to the user-owned trust file (never repo config).
+ */
+async function handleTrustCommand(
+  args: string,
+  ctx: {
+    cwd: string;
+    hasUI: boolean;
+    ui: {
+      confirm: (title: string, message: string) => Promise<boolean>;
+      select: (title: string, options: string[]) => Promise<string | undefined>;
+      notify: (message: string, type?: "info" | "warning" | "error") => void;
+    };
+  },
+): Promise<void> {
+  const parts = args.trim().split(/\s+/).filter(Boolean);
+
+  if (parts.length === 0 || parts[0] !== "trust") {
+    ctx.ui.notify(TRUST_COMMAND_USAGE);
+    return;
+  }
+
+  const subcommand = parts[1] ?? "trust";
+  const discovery = discoverAgents(ctx.cwd, "project");
+
+  if (subcommand === "status") {
+    if (!discovery.projectAgentsDir) {
+      ctx.ui.notify("Project-local subagents: not trusted (no project agents dir found here).");
+      return;
+    }
+    const trustSource = getTrustSource(discovery.projectAgentsDir);
+    ctx.ui.notify(
+      trustSource
+        ? `Project-local subagents: trusted\nRepo: ${discovery.projectRoot}\nAgents dir: ${discovery.projectAgentsDir}\nTrust source: ${trustSource}`
+        : `Project-local subagents: not trusted\nRepo: ${discovery.projectRoot}\nAgents dir: ${discovery.projectAgentsDir}`,
+    );
+    return;
+  }
+
+  if (subcommand === "list") {
+    const entries = listTrustedProjectAgentDirs();
+    if (entries.length === 0) {
+      ctx.ui.notify("No trusted project-agent locations.");
+      return;
+    }
+    ctx.ui.notify(
+      `Trusted project-agent locations (${entries.length}):\n` +
+        entries
+          .map(
+            (entry) =>
+              `  - ${entry.agentsDir}\n    repo: ${entry.projectRoot}\n    since: ${entry.trustedAt}`,
+          )
+          .join("\n"),
+    );
+    return;
+  }
+
+  if (subcommand === "revoke") {
+    if (!discovery.projectAgentsDir) {
+      ctx.ui.notify("No project-local agents found in this repository.", "warning");
+      return;
+    }
+    const removed = revokeProjectAgentsDir(discovery.projectAgentsDir);
+    ctx.ui.notify(
+      removed
+        ? `Revoked trust for project-local agents: ${discovery.projectAgentsDir}`
+        : `Project-local agents were not trusted: ${discovery.projectAgentsDir}`,
+      removed ? "info" : "warning",
+    );
+    return;
+  }
+
+  // "trust" (default) and "trust session" require an interactive confirmation.
+  if (subcommand !== "trust" && subcommand !== "session") {
+    ctx.ui.notify(TRUST_COMMAND_USAGE);
+    return;
+  }
+
+  if (!discovery.projectAgentsDir || !discovery.projectRoot) {
+    ctx.ui.notify("No project-local agents found in this repository.", "warning");
+    return;
+  }
+
+  if (!ctx.hasUI) {
+    ctx.ui.notify("/subagent trust requires interactive mode.", "warning");
+    return;
+  }
+
+  const scopeLabel = subcommand === "session" ? "for this session only" : "for this repository";
+  const approved = await ctx.ui.confirm(
+    `Trust project-local subagents ${scopeLabel}?`,
+    buildProjectAgentTrustBody(discovery),
+  );
+  if (!approved) {
+    ctx.ui.notify("Trust canceled.");
+    return;
+  }
+
+  if (subcommand === "session") {
+    trustProjectAgentsDirForSession(discovery.projectAgentsDir);
+    ctx.ui.notify(
+      `Trusted project-local agents for this session only: ${discovery.projectAgentsDir}`,
+    );
+    return;
+  }
+
+  const duration = await ctx.ui.select("Trust duration", [
+    "Permanently (user settings)",
+    "This session only",
+  ]);
+  if (duration === "Permanently (user settings)") {
+    trustProjectAgentsDir(discovery.projectRoot, discovery.projectAgentsDir);
+    ctx.ui.notify(
+      `Trusted project-local agents: ${discovery.projectAgentsDir}\nTrust stored in user settings.`,
+    );
+  } else if (duration === "This session only") {
+    trustProjectAgentsDirForSession(discovery.projectAgentsDir);
+    ctx.ui.notify(
+      `Trusted project-local agents for this session only: ${discovery.projectAgentsDir}`,
+    );
+  } else {
+    ctx.ui.notify("Trust canceled.");
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Extension entry point
 // ---------------------------------------------------------------------------
 
@@ -481,6 +644,25 @@ export default function (pi: ExtensionAPI) {
     description:
       "Block delegating to agents already in the current delegation stack (default: true).",
     type: "boolean",
+  });
+  pi.registerCommand("subagent", {
+    description:
+      "Manage persistent trust for project-local subagents (trust, trust status, trust revoke, trust list, trust session)",
+    getArgumentCompletions: (prefix) => {
+      const candidates = [
+        "trust",
+        "trust status",
+        "trust revoke",
+        "trust list",
+        "trust session",
+      ];
+      return candidates
+        .filter((candidate) => candidate.startsWith(prefix))
+        .map((value) => ({ value, label: value }));
+    },
+    handler: async (args, ctx) => {
+      await handleTrustCommand(args, ctx);
+    },
   });
 
   const depthConfig = resolveDelegationDepthConfig(pi);
@@ -790,7 +972,14 @@ This guard prevents self-recursion and cyclic handoffs (for example A -> B -> A)
           namedRequested,
         );
         const shouldConfirmProjectAgents = params.confirmProjectAgents ?? true;
-        if (requestedProjectAgents.length > 0 && shouldConfirmProjectAgents) {
+        const projectAgentsTrusted =
+          discovery.projectAgentsDir !== null &&
+          isProjectAgentsDirTrusted(discovery.projectAgentsDir);
+        if (
+          requestedProjectAgents.length > 0 &&
+          shouldConfirmProjectAgents &&
+          !projectAgentsTrusted
+        ) {
           if (ctx.hasUI) {
             const approved = await confirmProjectAgentsIfNeeded(
               requestedProjectAgents,

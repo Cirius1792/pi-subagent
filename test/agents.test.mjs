@@ -84,6 +84,7 @@ test("PI_CODING_AGENT_DIR overrides the default user agent directory", () => {
     });
 
     assert.equal(discovery.projectAgentsDir, null);
+    assert.equal(discovery.projectRoot, null);
     assert.deepEqual(
       discovery.agents.map((agent) => ({ name: agent.name, source: agent.source })),
       [{ name: "override-agent", source: "user" }],
@@ -115,6 +116,7 @@ test("project agents override the active user config directory", () => {
     });
 
     assert.equal(discovery.projectAgentsDir, path.join(projectDir, ".pi", "agents"));
+    assert.equal(discovery.projectRoot, projectDir);
 
     const byName = new Map(discovery.agents.map((agent) => [agent.name, agent]));
     assert.equal(byName.get("shared")?.source, "project");

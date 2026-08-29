@@ -40,6 +40,7 @@ export interface InlineAgentDefinition {
 export interface AgentDiscoveryResult {
 	agents: AgentConfig[];
 	projectAgentsDir: string | null;
+	projectRoot: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -50,17 +51,24 @@ function isDirectory(p: string): boolean {
 	try { return fs.statSync(p).isDirectory(); } catch { return false; }
 }
 
-function getUserAgentsDir(): string {
-	const configDir = process.env["PI_CODING_AGENT_DIR"]?.trim() || path.join(os.homedir(), ".pi", "agent");
-	return path.join(configDir, "agents");
+/** Root of the user-owned Pi agent config directory (env override or ~/.pi/agent). */
+export function getUserConfigRoot(): string {
+	return process.env["PI_CODING_AGENT_DIR"]?.trim() || path.join(os.homedir(), ".pi", "agent");
 }
 
-/** Walk up from `cwd` looking for a `.pi/agents` directory. */
-function findNearestProjectAgentsDir(cwd: string): string | null {
+function getUserAgentsDir(): string {
+	return path.join(getUserConfigRoot(), "agents");
+}
+
+/**
+ * Walk up from `cwd` looking for a `.pi/agents` directory.
+ * Returns the project root and the agents directory, or null when absent.
+ */
+function findNearestProjectAgents(cwd: string): { projectRoot: string; projectAgentsDir: string } | null {
 	let dir = cwd;
 	while (true) {
 		const candidate = path.join(dir, ".pi", "agents");
-		if (isDirectory(candidate)) return candidate;
+		if (isDirectory(candidate)) return { projectRoot: dir, projectAgentsDir: candidate };
 		const parent = path.dirname(dir);
 		if (parent === dir) return null;
 		dir = parent;
@@ -193,19 +201,22 @@ export function normalizeInlineAgentDefinition(definition: InlineAgentDefinition
  */
 export function discoverAgents(cwd: string, scope: AgentScope): AgentDiscoveryResult {
 	const userAgentsDir = getUserAgentsDir();
-	const projectAgentsDir = findNearestProjectAgentsDir(cwd);
+	const project = findNearestProjectAgents(cwd);
+	const projectAgentsDir = project?.projectAgentsDir ?? null;
+	const projectRoot = project?.projectRoot ?? null;
 
 	const userAgents = scope === "project" ? [] : loadAgentsFromDir(userAgentsDir, "user");
 	const projectAgents = scope === "user" || !projectAgentsDir ? [] : loadAgentsFromDir(projectAgentsDir, "project");
 
 	if (scope === "user") {
-		return { agents: userAgents, projectAgentsDir };
+		return { agents: userAgents, projectAgentsDir, projectRoot };
 	}
 	if (scope === "project") {
-		return { agents: projectAgents, projectAgentsDir };
+		return { agents: projectAgents, projectAgentsDir, projectRoot };
 	}
 	return {
 		agents: mergeAgents(userAgents, projectAgents),
 		projectAgentsDir,
+		projectRoot,
 	};
 }

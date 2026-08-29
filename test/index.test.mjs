@@ -44,6 +44,7 @@ function createTestableIndexModule() {
           systemPrompt: "You are project reviewer.",
         }],
         projectAgentsDir: "/tmp/.pi/agents",
+        projectRoot: "/tmp",
       };
     }
 
@@ -69,6 +70,24 @@ function createTestableIndexModule() {
         filePath: "(inline agent definition)",
       };
     }\n`,
+  );
+  fs.writeFileSync(
+    path.join(tmpDir, "trust.js"),
+    `const TRUSTED = process.env.PI_SUBAGENT_TEST_TRUSTED === "1";
+     const REVOKED = process.env.PI_SUBAGENT_TEST_REVOKED === "1";
+     const TRUST_ENTRIES = process.env.PI_SUBAGENT_TEST_TRUST_ENTRIES
+       ? JSON.parse(process.env.PI_SUBAGENT_TEST_TRUST_ENTRIES)
+       : [];
+
+     export function isProjectAgentsDirTrusted() { return TRUSTED; }
+     export function getTrustSource() {
+       return process.env.PI_SUBAGENT_TEST_TRUST_SOURCE || (TRUSTED ? "user settings" : null);
+     }
+     export function trustProjectAgentsDir() {}
+     export function trustProjectAgentsDirForSession() {}
+     export function revokeProjectAgentsDir() { return REVOKED; }
+     export function listTrustedProjectAgentDirs() { return TRUST_ENTRIES; }
+`,
   );
   fs.writeFileSync(
     path.join(tmpDir, "render.js"),
@@ -145,7 +164,7 @@ function createTestableIndexModule() {
   };
 }
 
-function runSubagentTool(moduleUrl, params) {
+function runSubagentTool(moduleUrl, params, env = {}) {
   const script = `
     import extension from ${JSON.stringify(moduleUrl)};
 
@@ -154,6 +173,7 @@ function runSubagentTool(moduleUrl, params) {
       registerFlag() {},
       on() {},
       registerTool(def) { tool = def; },
+      registerCommand() {},
       getFlag() { return undefined; },
     };
 
@@ -181,7 +201,96 @@ function runSubagentTool(moduleUrl, params) {
     execFileSync(
       "node",
       ["--experimental-strip-types", "--input-type=module", "-e", script],
-      { encoding: "utf8" },
+      { encoding: "utf8", env: { ...process.env, ...env } },
+    ),
+  );
+}
+
+function runSubagentToolWithUI(moduleUrl, params, uiSource, env = {}) {
+  const script = `
+    import extension from ${JSON.stringify(moduleUrl)};
+
+    let tool;
+    const pi = {
+      registerFlag() {},
+      on() {},
+      registerTool(def) { tool = def; },
+      registerCommand() {},
+      getFlag() { return undefined; },
+    };
+
+    extension(pi);
+
+    const ui = ${uiSource};
+    const result = await tool.execute(
+      "tool-call-1",
+      ${JSON.stringify(params)},
+      undefined,
+      undefined,
+      {
+        cwd: process.cwd(),
+        hasUI: true,
+        ui,
+        sessionManager: {
+          getHeader() { return { version: 1 }; },
+          getBranch() { return []; },
+        },
+      },
+    );
+
+    process.stdout.write(JSON.stringify(result));
+  `;
+
+  return JSON.parse(
+    execFileSync(
+      "node",
+      ["--experimental-strip-types", "--input-type=module", "-e", script],
+      { encoding: "utf8", env: { ...process.env, ...env } },
+    ),
+  );
+}
+
+function runSubagentCommand(moduleUrl, args, options = {}) {
+  const {
+    hasUI = true,
+    confirmResult = true,
+    selectResult = "Permanently (user settings)",
+    env = {},
+  } = options;
+  const script = `
+    import extension from ${JSON.stringify(moduleUrl)};
+
+    let command;
+    const pi = {
+      registerFlag() {},
+      on() {},
+      registerTool() {},
+      registerCommand(name, def) { command = { name, def }; },
+      getFlag() { return undefined; },
+    };
+
+    extension(pi);
+
+    const notifications = [];
+    const ctx = {
+      cwd: "/tmp",
+      hasUI: ${JSON.stringify(hasUI)},
+      ui: {
+        confirm: async () => ${JSON.stringify(confirmResult)},
+        select: async () => ${JSON.stringify(selectResult)},
+        notify: (message, type) => notifications.push({ message, type }),
+      },
+    };
+
+    await command.def.handler(${JSON.stringify(args)}, ctx);
+    process.stdout.write(JSON.stringify({ name: command.name, notifications }));
+  `;
+
+  return JSON.parse(
+    execFileSync(
+      "node",
+      ["--experimental-strip-types", "--input-type=module", "-e", script],
+      { encoding: "utf8", env: { ...process.env, ...env } },
     ),
   );
 }
@@ -195,6 +304,7 @@ function renderRegisteredToolCall(moduleUrl, args) {
       registerFlag() {},
       on() {},
       registerTool(def) { tool = def; },
+      registerCommand() {},
       getFlag() { return undefined; },
     };
 
@@ -227,6 +337,7 @@ function inspectSubagentTool(moduleUrl) {
       registerFlag() {},
       on() {},
       registerTool(def) { tool = def; },
+      registerCommand() {},
       getFlag() { return undefined; },
     };
 
@@ -677,6 +788,7 @@ test("cycle prevention applies to inline agent names", () => {
               registerFlag() {},
               on() {},
               registerTool(def) { tool = def; },
+              registerCommand() {},
               getFlag() { return undefined; },
             };
 
@@ -879,6 +991,318 @@ test("renderCall previews inline agentDefinition names", () => {
     assert.match(parallelPreview, /\n  reviewer Review this diff/);
     assert.doesNotMatch(singlePreview, /subagent \.\.\. \[spawn\]/);
     assert.doesNotMatch(parallelPreview, /undefined/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("named project agents are blocked in non-UI mode when not trusted", () => {
+  const { moduleUrl, cleanup } = createTestableIndexModule();
+
+  try {
+    const result = runSubagentTool(moduleUrl, {
+      agent: "reviewer",
+      task: "Review this diff",
+    });
+
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /project-local agent confirmation is required in non-UI mode/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("named project agents run in non-UI mode when the repo is trusted", () => {
+  const { moduleUrl, cleanup } = createTestableIndexModule();
+
+  try {
+    const result = runSubagentTool(
+      moduleUrl,
+      {
+        agent: "reviewer",
+        task: "Review this diff",
+      },
+      { PI_SUBAGENT_TEST_TRUSTED: "1" },
+    );
+
+    assert.equal(result.isError, undefined);
+    assert.match(result.content[0].text, /inline success reviewer project/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("trusted project agents skip the confirmation dialog in UI mode", () => {
+  const { moduleUrl, cleanup } = createTestableIndexModule();
+
+  try {
+    const result = runSubagentToolWithUI(
+      moduleUrl,
+      {
+        agent: "reviewer",
+        task: "Review this diff",
+      },
+      `{ confirm() { throw new Error("confirm should not be called for a trusted repo"); } }`,
+      { PI_SUBAGENT_TEST_TRUSTED: "1" },
+    );
+
+    assert.equal(result.isError, undefined);
+    assert.match(result.content[0].text, /inline success reviewer project/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("untrusted project agents are canceled when the user declines in UI mode", () => {
+  const { moduleUrl, cleanup } = createTestableIndexModule();
+
+  try {
+    const result = runSubagentToolWithUI(
+      moduleUrl,
+      {
+        agent: "reviewer",
+        task: "Review this diff",
+      },
+      `{ confirm: async () => false }`,
+    );
+
+    assert.equal(result.isError, undefined);
+    assert.match(result.content[0].text, /Canceled: project-local agents not approved/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("untrusted project agents run when the user approves in UI mode", () => {
+  const { moduleUrl, cleanup } = createTestableIndexModule();
+
+  try {
+    const result = runSubagentToolWithUI(
+      moduleUrl,
+      {
+        agent: "reviewer",
+        task: "Review this diff",
+      },
+      `{ confirm: async () => true }`,
+    );
+
+    assert.equal(result.isError, undefined);
+    assert.match(result.content[0].text, /inline success reviewer project/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("confirmProjectAgents false suppresses the prompt even for untrusted repos", () => {
+  const { moduleUrl, cleanup } = createTestableIndexModule();
+
+  try {
+    const result = runSubagentTool(moduleUrl, {
+      agent: "reviewer",
+      task: "Review this diff",
+      confirmProjectAgents: false,
+    });
+
+    assert.equal(result.isError, undefined);
+    assert.match(result.content[0].text, /inline success reviewer project/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("/subagent registers a trust command", () => {
+  const { moduleUrl, cleanup } = createTestableIndexModule();
+
+  try {
+    const result = runSubagentCommand(moduleUrl, "");
+
+    assert.equal(result.name, "subagent");
+    assert.match(result.notifications[0].message, /Usage:/);
+    assert.match(result.notifications[0].message, /\/subagent trust/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("/subagent trust persists trust after user approval", () => {
+  const { moduleUrl, cleanup } = createTestableIndexModule();
+
+  try {
+    const result = runSubagentCommand(moduleUrl, "trust", {
+      confirmResult: true,
+      selectResult: "Permanently (user settings)",
+    });
+
+    const joined = result.notifications.map((n) => n.message).join("\n");
+    assert.match(joined, /Trusted project-local agents: \/tmp\/.pi\/agents/);
+    assert.match(joined, /Trust stored in user settings/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("/subagent trust session trusts without writing to disk", () => {
+  const { moduleUrl, cleanup } = createTestableIndexModule();
+
+  try {
+    const result = runSubagentCommand(moduleUrl, "trust session", {
+      confirmResult: true,
+    });
+
+    const joined = result.notifications.map((n) => n.message).join("\n");
+    assert.match(joined, /Trusted project-local agents for this session only: \/tmp\/.pi\/agents/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("/subagent trust canceled by the user", () => {
+  const { moduleUrl, cleanup } = createTestableIndexModule();
+
+  try {
+    const result = runSubagentCommand(moduleUrl, "trust", {
+      confirmResult: false,
+    });
+
+    const joined = result.notifications.map((n) => n.message).join("\n");
+    assert.match(joined, /Trust canceled/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("/subagent trust requires interactive mode without UI", () => {
+  const { moduleUrl, cleanup } = createTestableIndexModule();
+
+  try {
+    const result = runSubagentCommand(moduleUrl, "trust", { hasUI: false });
+
+    const joined = result.notifications.map((n) => n.message).join("\n");
+    assert.match(joined, /requires interactive mode/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("/subagent trust status reports untrusted repos", () => {
+  const { moduleUrl, cleanup } = createTestableIndexModule();
+
+  try {
+    const result = runSubagentCommand(moduleUrl, "trust status");
+
+    const joined = result.notifications.map((n) => n.message).join("\n");
+    assert.match(joined, /Project-local subagents: not trusted/);
+    assert.match(joined, /Agents dir: \/tmp\/.pi\/agents/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("/subagent trust status reports trusted repos", () => {
+  const { moduleUrl, cleanup } = createTestableIndexModule();
+
+  try {
+    const result = runSubagentCommand(moduleUrl, "trust status", {
+      env: { PI_SUBAGENT_TEST_TRUSTED: "1" },
+    });
+
+    const joined = result.notifications.map((n) => n.message).join("\n");
+    assert.match(joined, /Project-local subagents: trusted/);
+    assert.match(joined, /Trust source: user settings/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("/subagent trust status reports session trust", () => {
+  const { moduleUrl, cleanup } = createTestableIndexModule();
+
+  try {
+    const result = runSubagentCommand(moduleUrl, "trust status", {
+      env: { PI_SUBAGENT_TEST_TRUSTED: "1", PI_SUBAGENT_TEST_TRUST_SOURCE: "session" },
+    });
+
+    const joined = result.notifications.map((n) => n.message).join("\n");
+    assert.match(joined, /Project-local subagents: trusted/);
+    assert.match(joined, /Trust source: session/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("/subagent trust revoke removes trust", () => {
+  const { moduleUrl, cleanup } = createTestableIndexModule();
+
+  try {
+    const result = runSubagentCommand(moduleUrl, "trust revoke", {
+      env: { PI_SUBAGENT_TEST_REVOKED: "1" },
+    });
+
+    const joined = result.notifications.map((n) => n.message).join("\n");
+    assert.match(joined, /Revoked trust for project-local agents: \/tmp\/.pi\/agents/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("/subagent trust revoke reports repos that were not trusted", () => {
+  const { moduleUrl, cleanup } = createTestableIndexModule();
+
+  try {
+    const result = runSubagentCommand(moduleUrl, "trust revoke");
+
+    const joined = result.notifications.map((n) => n.message).join("\n");
+    assert.match(joined, /Project-local agents were not trusted/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("/subagent trust list shows trusted locations", () => {
+  const { moduleUrl, cleanup } = createTestableIndexModule();
+
+  try {
+    const result = runSubagentCommand(moduleUrl, "trust list", {
+      env: {
+        PI_SUBAGENT_TEST_TRUST_ENTRIES: JSON.stringify([
+          {
+            agentsDir: "/tmp/.pi/agents",
+            projectRoot: "/tmp",
+            trustedAt: "2026-05-22T12:34:56.000Z",
+          },
+        ]),
+      },
+    });
+
+    const joined = result.notifications.map((n) => n.message).join("\n");
+    assert.match(joined, /Trusted project-agent locations \(1\)/);
+    assert.match(joined, /\/tmp\/.pi\/agents/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("/subagent trust list reports no trusted locations", () => {
+  const { moduleUrl, cleanup } = createTestableIndexModule();
+
+  try {
+    const result = runSubagentCommand(moduleUrl, "trust list");
+
+    const joined = result.notifications.map((n) => n.message).join("\n");
+    assert.match(joined, /No trusted project-agent locations/);
+  } finally {
+    cleanup();
+  }
+});
+
+test("/subagent with unknown subcommand shows usage", () => {
+  const { moduleUrl, cleanup } = createTestableIndexModule();
+
+  try {
+    const result = runSubagentCommand(moduleUrl, "bogus");
+
+    const joined = result.notifications.map((n) => n.message).join("\n");
+    assert.match(joined, /Usage:/);
   } finally {
     cleanup();
   }
